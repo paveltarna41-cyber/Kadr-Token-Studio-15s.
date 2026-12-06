@@ -1,34 +1,103 @@
 name: Build Android APK
-
 on: [push, workflow_dispatch]
-
 permissions:
   contents: read
-
 jobs:
   build:
     runs-on: ubuntu-24.04
-
     steps:
       - uses: actions/checkout@v4
-
       - name: Extract project
         run: unzip -o Kadr-Token-Studio-Android.zip
-
+      - name: Add Kadr launcher emblem
+        working-directory: token-studio-src
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          root = Path('app/src/main')
+          icon = root / 'res/drawable/kadr_emblem.xml'
+          icon.parent.mkdir(parents=True, exist_ok=True)
+          icon.write_text('''<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="80" android:viewportHeight="80">
+            <path android:fillColor="#111827" android:pathData="M20,0 H60 Q80,0 80,20 V60 Q80,80 60,80 H20 Q0,80 0,60 V20 Q0,0 20,0 Z"/>
+            <path android:fillColor="#00000000" android:strokeColor="#22D3EE" android:strokeWidth="3" android:pathData="M21,22 H59 Q65,22 65,28 V52 Q65,58 59,58 H21 Q15,58 15,52 V28 Q15,22 21,22 Z"/>
+            <path android:fillColor="#22D3EE" android:pathData="M33,29 L50,40 L33,51 Z"/>
+            <path android:fillColor="#FBBF24" android:pathData="M56,7 L45,24 H56 L51,37 L70,17 H59 L65,7 Z"/>
+          </vector>''', encoding='utf-8')
+          ns = 'http://schemas.android.com/apk/res/android'
+          ET.register_namespace('android', ns)
+          ET.register_namespace('tools', 'http://schemas.android.com/tools')
+          manifest = root / 'AndroidManifest.xml'
+          tree = ET.parse(manifest)
+          app = tree.getroot().find('application')
+          assert app is not None, 'Missing application'
+          for key in ('icon', 'roundIcon'):
+              app.set(f'{{{ns}}}{key}', '@drawable/kadr_emblem')
+          for tag in ('activity', 'activity-alias'):
+              for activity in app.findall(tag):
+                  for key in ('icon', 'roundIcon'):
+                      if f'{{{ns}}}{key}' in activity.attrib:
+                          activity.set(f'{{{ns}}}{key}', '@drawable/kadr_emblem')
+          def attr(key):
+              return f'{{{ns}}}{key}'
+          entries = app.findall('activity') + app.findall('activity-alias')
+          def filters(entry):
+              return entry.findall('intent-filter')
+          def has(f, tag, name):
+              return any(n.get(attr('name')) == name for n in f.findall(tag))
+          main = 'android.intent.action.MAIN'
+          launcher = 'android.intent.category.LAUNCHER'
+          existing = [(a, f) for a in entries for f in filters(a)
+                      if has(f, 'action', main) and has(f, 'category', launcher)]
+          if not existing:
+              candidates = [(a, f) for a in entries for f in filters(a)
+                            if has(f, 'action', main)]
+              if len(candidates) == 1:
+                  a, f = candidates[0]
+                  ET.SubElement(f, 'category', {attr('name'): launcher})
+              else:
+                  activities = app.findall('activity')
+                  named = [a for a in activities if a.get(attr('name'), '').split('.')[-1] == 'MainActivity']
+                  if len(named) == 1:
+                      a = named[0]
+                  elif len(activities) == 1:
+                      a = activities[0]
+                  else:
+                      raise RuntimeError('Cannot identify launcher activity unambiguously')
+                  f = ET.SubElement(a, 'intent-filter')
+                  ET.SubElement(f, 'action', {attr('name'): main})
+                  ET.SubElement(f, 'category', {attr('name'): launcher})
+              existing = [(a, f)]
+          for a, f in existing:
+              a.set(attr('exported'), 'true')
+              a.set(attr('enabled'), 'true')
+              a.set(attr('icon'), '@drawable/kadr_emblem')
+              a.set(attr('label'), 'Kadr Token Studio 15s')
+          app.set(attr('enabled'), 'true')
+          app.set(attr('label'), 'Kadr Token Studio 15s')
+          tree.write(manifest, encoding='utf-8', xml_declaration=True)
+          print('Launcher activity and Kadr emblem configured')
+          PY
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-
       - name: Build APK
         working-directory: token-studio-src
         run: gradle :app:assembleDebug --no-daemon
-
+      - name: Verify APK launcher entry
+        working-directory: token-studio-src
+        run: |
+          AAPT="$(find "${ANDROID_HOME:?}/build-tools" -type f -name aapt | sort -V | tail -n 1)"
+          test -x "$AAPT"
+          "$AAPT" dump badging app/build/outputs/apk/debug/app-debug.apk > apk-badging.txt
+          grep '^launchable-activity:' apk-badging.txt
+          grep '^application-icon-' apk-badging.txt
       - uses: actions/upload-artifact@v4
         with:
           name: Kadr-Token-Studio-APK
           path: token-studio-src/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
